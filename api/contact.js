@@ -13,11 +13,79 @@
 //   FROM_EMAIL              - Verified sender (e.g. scorecard@barkmediasolutions.com)
 //
 // Optional:
+//   TURNSTILE_SECRET_KEY    - Cloudflare Turnstile secret. When unset, verification is
+//                             skipped entirely and the form behaves as it did before.
 //   ALLOWED_ORIGIN          - For CORS. One origin, or several separated by commas.
 //                             (default: https://barkmediasolutions.com)
 // ============================================================
 
 import { Resend } from 'resend';
+
+/**
+ * The spam trap's field name. Must match the input rendered by
+ * barkmedia-site/src/components/ContactForm.astro.
+ *
+ * It was "honeypot" until October 2026, which is self-documenting to anything
+ * reading the markup - two agency pitches came through in one afternoon having
+ * simply left it alone. The name has to be meaningless to a scraper AND
+ * meaningless to browser autofill: a trap called "company" or "fax" gets filled
+ * by the browser for a real person, which turns the trap on the customer.
+ */
+const TRAP_FIELD = 'bmq_4k8';
+
+/**
+ * Cloudflare Turnstile. FAILS OPEN, deliberately.
+ *
+ * Returns 'ok' | 'failed' | 'skipped'. 'skipped' means no secret is configured
+ * or Cloudflare could not be reached - in both cases the submission proceeds,
+ * because an outage at Cloudflare must never cost a real enquiry. A 'failed'
+ * verdict flags the email; it does not drop it.
+ */
+async function verifyTurnstile(token, ip) {
+    const secret = process.env.TURNSTILE_SECRET_KEY;
+    if (!secret) return 'skipped';
+    if (!token) return 'failed';
+    try {
+        const body = new URLSearchParams({ secret, response: token });
+        if (ip) body.set('remoteip', ip);
+        const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body,
+        });
+        const out = await r.json();
+        return out.success ? 'ok' : 'failed';
+    } catch {
+        return 'skipped';
+    }
+}
+
+/**
+ * Circumstantial spam signals. FLAGS, NEVER BLOCKS.
+ *
+ * BARKmedia sells marketing, so a real prospect writes "I need more customers"
+ * in the same words a cold pitch does. Keyword filtering would eventually eat a
+ * real enquiry, so nothing here looks at what the message is about.
+ *
+ * company === name is the signal that caught both October 2026 pitches and is
+ * near enough false-positive free: a person types their business name, not
+ * their own name twice.
+ */
+function spamSignals({ name, company, website, email }, turnstile) {
+    const reasons = [];
+    if (name && company && name.toLowerCase() === company.toLowerCase()) {
+        reasons.push('company field repeats the name');
+    }
+    if (turnstile === 'failed') reasons.push('failed the Turnstile check');
+    const emailDomain = (email.split('@')[1] || '').toLowerCase();
+    const siteDomain = (website.replace(/^https?:\/\//, '').split('/')[0] || '')
+        .replace(/^www\./, '')
+        .toLowerCase();
+    if (emailDomain && siteDomain && emailDomain !== siteDomain) {
+        reasons.push('email domain and website domain differ');
+    }
+    return reasons;
+}
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -205,7 +273,7 @@ export default async function handler(req, res) {
         const payload = req.body || {};
 
         // Honeypot check — bots fill this, humans don't
-        if (payload.honeypot && payload.honeypot.trim() !== '') {
+        if (payload[TRAP_FIELD] && String(payload[TRAP_FIELD]).trim() !== '') {
             // Silently accept, don't send emails
             return res.status(200).json({ success: true });
         }
@@ -217,6 +285,16 @@ export default async function handler(req, res) {
         const phone = (payload.phone || '').trim();
         const website = (payload.website || '').trim();
         const message = (payload.message || '').trim();
+
+        // Turnstile first, so its verdict can feed the signals below. Both are
+        // advisory: nothing here rejects a submission, because a real customer
+        // behind a corporate proxy or a flaky network must still get through.
+        const turnstile = await verifyTurnstile(payload['cf-turnstile-response'], ip);
+        const flags = spamSignals({ name, company, website, email }, turnstile);
+        const suspected = flags.length >= 2;
+        if (flags.length) {
+            console.log(`[contact] signals: ${flags.join('; ')}${suspected ? ' - FLAGGED' : ''}`);
+        }
 
         // Basic validation — mirror the front-end's required fields
         if (!name || !email || !company || !subject) {
@@ -238,7 +316,7 @@ export default async function handler(req, res) {
             from: `BARKmedia Contact <${fromEmail}>`,
             to: notifyEmail,
             replyTo: email,
-            subject: `New Contact: ${name}${company ? ` (${company})` : ''} — ${subject}`,
+            subject: `${suspected ? '[Possible spam] ' : ''}` + `New Contact: ${name}${company ? ` (${company})` : ''} — ${subject}`,
             html: buildNotificationEmail(data)
         });
 
