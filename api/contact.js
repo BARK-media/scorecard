@@ -20,6 +20,7 @@
 // ============================================================
 
 import { Resend } from 'resend';
+import { sendEmail } from '../lib/send-email.js';
 
 /**
  * The spam trap's field name. Must match the input rendered by
@@ -311,41 +312,32 @@ export default async function handler(req, res) {
 
         const data = { name, email, phone, company, website, subject, message, submittedAt: new Date().toISOString() };
 
-        // Send notification to BARKmedia
-        const notificationPromise = resend.emails.send({
-            from: `BARKmedia Contact <${fromEmail}>`,
-            to: notifyEmail,
-            replyTo: email,
-            subject: `${suspected ? '[Possible spam] ' : ''}` + `New Contact: ${name}${company ? ` (${company})` : ''} — ${subject}`,
-            html: buildNotificationEmail(data)
-        });
-
-        // Send confirmation to the submitter
-        const confirmationPromise = resend.emails.send({
-            from: `Jared & Angela at BARKmedia <${fromEmail}>`,
-            to: email,
-            replyTo: notifyEmail,
-            subject: `Thanks for reaching out to BARKmedia`,
-            html: buildConfirmationEmail(data)
-        });
-
-        // Send both in parallel
-        const [notifyResult, confirmResult] = await Promise.allSettled([
-            notificationPromise,
-            confirmationPromise
-        ]);
-
-        // Log any errors but don't fail the whole request — at least one email might have gone through
-        if (notifyResult.status === 'rejected') {
-            console.error('Contact notification email failed:', notifyResult.reason);
-        }
-        if (confirmResult.status === 'rejected') {
-            console.error('Contact confirmation email failed:', confirmResult.reason);
-        }
-
-        // If the notification to us failed, treat it as an error — that's the one that matters most
-        if (notifyResult.status === 'rejected') {
+        // Ours goes first, on its own. If it fails the visitor is told it did not
+        // send and can try again, and nothing has gone to their inbox that says otherwise.
+        try {
+            await sendEmail(resend, {
+                from: `BARKmedia Contact <${fromEmail}>`,
+                to: notifyEmail,
+                replyTo: email,
+                subject: `${suspected ? '[Possible spam] ' : ''}` + `New Contact: ${name}${company ? ` (${company})` : ''} — ${subject}`,
+                html: buildNotificationEmail(data)
+            });
+        } catch (err) {
+            console.error('Contact notification email failed:', err.message);
             return res.status(500).json({ error: 'Email delivery failed' });
+        }
+
+        // We have the lead, so a problem emailing them a confirmation is logged, not shown as a failure.
+        try {
+            await sendEmail(resend, {
+                from: `Jared & Angela at BARKmedia <${fromEmail}>`,
+                to: email,
+                replyTo: notifyEmail,
+                subject: `Thanks for reaching out to BARKmedia`,
+                html: buildConfirmationEmail(data)
+            });
+        } catch (err) {
+            console.error('Contact confirmation email failed:', err.message);
         }
 
         return res.status(200).json({ success: true });
