@@ -2,7 +2,10 @@
   "name": "barkmedia-scorecard",
   "version": "1.0.0",
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
-    "resend": "^4.0.0"
+    "resend": "6.51.2"
   }
-} 
+}

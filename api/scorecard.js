@@ -15,6 +15,7 @@
 // ============================================================
 
 import { Resend } from 'resend';
+import { sendEmail } from '../lib/send-email.js';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -318,41 +319,32 @@ export default async function handler(req, res) {
         const fromEmail = process.env.FROM_EMAIL || 'scorecard@barkmediasolutions.com';
         const notifyEmail = process.env.NOTIFY_EMAIL || 'jared@barkmediasolutions.com';
 
-        // Send notification to BARKmedia
-        const notificationPromise = resend.emails.send({
-            from: `BARKmedia Scorecard <${fromEmail}>`,
-            to: notifyEmail,
-            replyTo: payload.contact.email,
-            subject: `New Scorecard: ${payload.contact.name} (${payload.contact.company}), Score ${payload.score}/10`,
-            html: buildNotificationEmail(payload)
-        });
-
-        // Send results to prospect
-        const prospectPromise = resend.emails.send({
-            from: `Jared & Angela at BARKmedia <${fromEmail}>`,
-            to: payload.contact.email,
-            replyTo: notifyEmail,
-            subject: `Your Local Visibility Scorecard Results: ${payload.score}/10`,
-            html: buildProspectEmail(payload)
-        });
-
-        // Send both in parallel
-        const [notifyResult, prospectResult] = await Promise.allSettled([
-            notificationPromise,
-            prospectPromise
-        ]);
-
-        // Log any errors but don't fail the whole request. At least one email might have gone through
-        if (notifyResult.status === 'rejected') {
-            console.error('Notification email failed:', notifyResult.reason);
-        }
-        if (prospectResult.status === 'rejected') {
-            console.error('Prospect email failed:', prospectResult.reason);
-        }
-
-        // If both failed, return error
-        if (notifyResult.status === 'rejected' && prospectResult.status === 'rejected') {
+        // Ours goes first, on its own. If it fails the visitor is told it did not
+        // send and can try again, and nothing has gone to their inbox that says otherwise.
+        try {
+            await sendEmail(resend, {
+                from: `BARKmedia Scorecard <${fromEmail}>`,
+                to: notifyEmail,
+                replyTo: payload.contact.email,
+                subject: `New Scorecard: ${payload.contact.name} (${payload.contact.company}), Score ${payload.score}/10`,
+                html: buildNotificationEmail(payload)
+            });
+        } catch (err) {
+            console.error('Notification email failed:', err.message);
             return res.status(500).json({ error: 'Email delivery failed' });
+        }
+
+        // We have the lead, so a problem emailing them their results is logged, not shown as a failure.
+        try {
+            await sendEmail(resend, {
+                from: `Jared & Angela at BARKmedia <${fromEmail}>`,
+                to: payload.contact.email,
+                replyTo: notifyEmail,
+                subject: `Your Local Visibility Scorecard Results: ${payload.score}/10`,
+                html: buildProspectEmail(payload)
+            });
+        } catch (err) {
+            console.error('Prospect email failed:', err.message);
         }
 
         return res.status(200).json({ success: true });
